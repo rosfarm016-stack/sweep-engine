@@ -1,0 +1,6 @@
+{
+  "name": "CRT H1 Model Scanner",
+  "description": "Real-time multi-asset CRT H1 liquidity sweep, HTF POI, CISD + FVG displacement, and OTE retest scanner powered by Deriv live market data.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

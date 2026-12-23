@@ -1,0 +1,555 @@
+// ═══════════════════════════════════════════════════════════
+// ████  ALL-IN-ONE SYSTEM X966 [DR BASL] - UNIFIED DECISION  ████
+// ═══════════════════════════════════════════════════════════
+//@version=6
+indicator("نظام شامل X966 [DR BASL] - قرار موحد", shorttitle="X966 Unified", overlay=true, max_bars_back=5000, max_labels_count=500, max_lines_count=500, max_boxes_count=500, max_polylines_count=100)
+
+// ═══════════════════════════════════════════════════════════
+// ████  MASTER SWITCHES  ████
+// ═══════════════════════════════════════════════════════════
+grpMaster = "المفاتيح الرئيسية"
+enSwingDelta = input.bool(true,  "1. تفعيل ضغط سوينغ دلتا", group=grpMaster, inline="m1")
+enChochVwap  = input.bool(true,  "2. تفعيل CHoCH VWAP", group=grpMaster, inline="m2")
+enSupertrend = input.bool(true,  "3. تفعيل السوبرترند", group=grpMaster, inline="m3")
+showDash     = input.bool(true,  "إظهار لوحة المعلومات", group=grpMaster)
+sendJsonAlerts = input.bool(true, "إرسال تنبيه JSON موحد عبر alert()", group=grpMaster)
+
+// ═══════════════════════════════════════════════════════════
+// ████  GLOBAL MATH & QUANT FILTERS  ████
+// ═══════════════════════════════════════════════════════════
+int bi = bar_index
+float atrNow = ta.atr(50)
+
+// تغيير جوهري: فلتر الحجم أصبح قيمة قابلة للتثبيت على الإغلاق بدل قراءة لحظية للقرار.
+grpVol = "فلتر الحجم والنظام"
+volLen = input.int(20, "طول متوسط الحجم", minval=1, group=grpVol, inline="vol")
+volSpikeMult = input.float(1.5, "مضاعف اندفاع الحجم", minval=0.1, step=0.1, group=grpVol, inline="vol")
+adxThreshold = input.float(25.0, "حد ADX للترند", minval=1.0, step=0.5, group=grpVol)
+
+float volSma = ta.sma(volume, volLen)
+float volRatio = volSma > 0 ? volume / volSma : 0.0
+bool volSpikeRaw = volRatio > volSpikeMult
+
+[_, _, adx] = ta.dmi(14, 14)
+bool isTrendingRaw = adx > adxThreshold
+
+// تغيير جوهري: تثبيت فلاتر القرار على الإغلاق حتى لا تتذبذب اللوحة والتنبيهات داخل الشمعة.
+var bool volSpikeConfirmed = false
+var bool isTrendingConfirmed = false
+var float volRatioConfirmed = na
+var float adxConfirmed = na
+if barstate.isconfirmed
+    volSpikeConfirmed := volSpikeRaw
+    isTrendingConfirmed := isTrendingRaw
+    volRatioConfirmed := volRatio
+    adxConfirmed := adx
+
+// Adaptive Risk / Dynamic Trailing (Kaufman Efficiency Ratio)
+float changeStr = math.abs(close - nz(close[10]))
+float volat = math.sum(math.abs(close - nz(close[1])), 10)
+float ker = volat != 0 ? changeStr / volat : 0.0
+float dynAtrMult = 1.0 + ker
+
+// ═══════════════════════════════════════════════════════════
+// ████  THEME-AWARE COLORS ENGINE  ████
+// ═══════════════════════════════════════════════════════════
+// تغيير جوهري: محرك ألوان ذكي يتكيّف مع خلفية الشارت.
+f_clamp255(float v) =>
+    int(math.max(0.0, math.min(255.0, math.round(v))))
+
+f_luminance(color c) =>
+    (0.299 * color.r(c) + 0.587 * color.g(c) + 0.114 * color.b(c)) / 255.0
+
+f_darkenColor(color c, float factor) =>
+    color.rgb(f_clamp255(color.r(c) * (1.0 - factor)), f_clamp255(color.g(c) * (1.0 - factor)), f_clamp255(color.b(c) * (1.0 - factor)))
+
+f_brightenColor(color c, float factor) =>
+    color.rgb(f_clamp255(color.r(c) + (255.0 - color.r(c)) * factor), f_clamp255(color.g(c) + (255.0 - color.g(c)) * factor), f_clamp255(color.b(c) + (255.0 - color.b(c)) * factor))
+
+float themeLuminance = f_luminance(chart.bg_color)
+bool themeIsDark = themeLuminance < 0.50
+color themeTextColor = themeIsDark ? color.white : color.rgb(20, 20, 20)
+color themeMutedTextColor = themeIsDark ? color.rgb(190, 190, 190) : color.rgb(80, 80, 80)
+color themePanelBg = themeIsDark ? color.new(color.black, 35) : color.new(color.white, 15)
+color themeHeaderBg = themeIsDark ? color.new(color.black, 10) : color.new(color.gray, 80)
+color themeBorderColor = themeIsDark ? color.new(color.gray, 35) : color.new(color.gray, 55)
+
+// ═══════════════════════════════════════════════════════════
+// ████  HELPERS  ████
+// ═══════════════════════════════════════════════════════════
+alphaFromTracking(float x) =>
+    1.0 - math.exp(-math.log(2.0) / math.max(1.0, x))
+
+copyPoints(array<chart.point> src) =>
+    array<chart.point> dst = array.new<chart.point>()
+    int sz = array.size(src)
+    if sz > 0
+        for i = 0 to sz - 1
+            chart.point p = array.get(src, i)
+            array.push(dst, chart.point.from_index(p.index, p.price))
+    dst
+
+f_sysDirStr(bool condUp, bool condDn, bool sysEn) =>
+    sysEn ? (condUp ? "صاعد" : condDn ? "هابط" : "محايد") : "متوقف"
+
+f_sysDirCol(bool condUp, bool condDn, bool sysEn, color bullCol, color bearCol) =>
+    sysEn ? (condUp ? color.new(bullCol, 80) : condDn ? color.new(bearCol, 80) : color.new(color.gray, 82)) : color.new(color.gray, 88)
+
+f_grade(float score, int alignedSystems, string bias) =>
+    string g = "D"
+    if bias == "neutral" or alignedSystems == 0
+        g := "D"
+    else if alignedSystems < 2
+        // تغيير جوهري: لا تُمنح درجة A أو أعلى من نظام واحد فقط.
+        g := score >= 45 ? "B" : score >= 30 ? "C" : "D"
+    else
+        g := score >= 90 ? "AAA" : score >= 80 ? "AA" : score >= 70 ? "A" : score >= 55 ? "B" : score >= 40 ? "C" : "D"
+    g
+
+f_gradeCol(string g) =>
+    g == "AAA" or g == "AA" or g == "A" ? color.new(color.green, 75) : g == "B" ? color.new(color.orange, 78) : g == "C" ? color.new(color.gray, 80) : color.new(color.red, 80)
+
+f_boolJson(bool x) =>
+    x ? "true" : "false"
+
+// ═══════════════════════════════════════════════════════════
+// ████  SMART RR ENGINE (UDT)  ████
+// ═══════════════════════════════════════════════════════════
+type lineState
+    array<chart.point> pts
+    polyline line
+
+type RR_System
+    line eL
+    line sL
+    box tB
+    linefill rF
+    label eLbl
+    label sLbl
+    label tLbl
+
+method drawRR(RR_System this, float entry, float sl, float tp, color bullCol, color bearCol, bool isBull, string sysName) =>
+    color c = isBull ? bullCol : bearCol
+    color slC = isBull ? bearCol : bullCol
+
+    if not na(this.eL)
+        line.delete(this.eL), line.delete(this.sL), box.delete(this.tB), linefill.delete(this.rF)
+        label.delete(this.eLbl), label.delete(this.sLbl), label.delete(this.tLbl)
+
+    this.eL := line.new(bi, entry, bi, entry, color=color.new(c, 20), width=2)
+    this.sL := line.new(bi, sl, bi, sl, color=color.new(slC, 20), width=2)
+    this.tB := box.new(bi, tp + atrNow * 0.2, bi, tp - atrNow * 0.2, bgcolor=color.new(c, 85), border_color=color.new(c, 50))
+    this.rF := linefill.new(this.eL, this.sL, color.new(slC, 85))
+
+    this.eLbl := label.new(bi + 8, entry, sysName + " دخول\n" + str.tostring(entry, format.mintick), color=color.new(c, 80), textcolor=themeTextColor, style=label.style_label_left)
+    this.sLbl := label.new(bi + 8, sl, "وقف\n" + str.tostring(sl, format.mintick), color=color.new(slC, 80), textcolor=themeTextColor, style=label.style_label_left)
+    this.tLbl := label.new(bi + 8, tp, "هدف\n" + str.tostring(tp, format.mintick), color=color.new(c, 80), textcolor=themeTextColor, style=label.style_label_left)
+
+method updateRR(RR_System this) =>
+    if not na(this.eL)
+        line.set_x2(this.eL, bi), line.set_x2(this.sL, bi), box.set_right(this.tB, bi)
+        label.set_x(this.eLbl, bi + 8), label.set_x(this.sLbl, bi + 8), label.set_x(this.tLbl, bi + 8)
+
+// تغيير جوهري: RR واحد فقط يقرأ من محرك القرار الموحد بدل ثلاثة RR متنافسة.
+var RR_System rr_unified = RR_System.new(na, na, na, na, na, na, na)
+
+// ═══════════════════════════════════════════════════════════
+// ████  1. SWING DELTA PRESSURE (+ Z-SCORE)  ████
+// ═══════════════════════════════════════════════════════════
+grpSwing = "1. إعدادات سوينغ دلتا"
+sd_swLen  = input.int(50, "طول الكشف", minval=2, group=grpSwing)
+sd_rr     = input.float(2.0, "المخاطرة:العائد", minval=0.1, step=0.1, group=grpSwing, inline="sdrr")
+sd_slM    = input.float(3.0, "مضاعف ATR الأساسي", minval=0.1, step=0.1, group=grpSwing, inline="sdrr")
+sd_zExtreme = input.float(2.0, "حد Z-Score المتطرف", minval=0.1, step=0.1, group=grpSwing)
+sd_bullCol = input.color(color.rgb(0, 176, 230), "صاعد", group=grpSwing, inline="sdc")
+sd_bearCol = input.color(color.rgb(137, 82, 255), "هابط", group=grpSwing, inline="sdc")
+
+var float sd_sh = na
+var float sd_sl = na
+var int sd_shb = bi
+var int sd_slb = bi
+
+int hBars = ta.highestbars(high, sd_swLen)
+int lBars = ta.lowestbars(low, sd_swLen)
+
+if hBars == 0
+    sd_sh := high
+    sd_shb := bi
+if lBars == 0
+    sd_sl := low
+    sd_slb := bi
+
+int sd_dirRaw = sd_shb > sd_slb ? 1 : -1
+bool sd_flipRaw = sd_dirRaw != nz(sd_dirRaw[1], sd_dirRaw)
+
+// Pressure Math
+float sd_tr = math.max(ta.tr(true), syminfo.mintick)
+float sd_body = close - open
+float sd_bSz = math.abs(sd_body)
+float sd_uW = high - math.max(open, close)
+float sd_lW = math.min(open, close) - low
+float sd_totC = math.max(sd_bSz + sd_uW + sd_lW, syminfo.mintick)
+float sd_bStr = ((close - low) / sd_tr) * 0.6 + (sd_lW / sd_totC) * 0.25 + (sd_body > 0 ? (sd_body / sd_tr) * 0.35 : 0)
+float sd_sStr = ((high - close) / sd_tr) * 0.6 + (sd_uW / sd_totC) * 0.25 + (sd_body < 0 ? (-sd_body / sd_tr) * 0.35 : 0)
+float sd_eVB = volume * sd_bStr
+float sd_eVS = volume * sd_sStr
+float sd_nTot = sd_eVB + sd_eVS
+sd_eVB := sd_nTot > 0 ? volume * (sd_eVB / sd_nTot) : 0
+sd_eVS := sd_nTot > 0 ? volume * (sd_eVS / sd_nTot) : 0
+float sd_dV = sd_eVB - sd_eVS
+
+// Z-Score Math
+float sd_dVSma = ta.sma(sd_dV, 50)
+float sd_dVStdev = ta.stdev(sd_dV, 50)
+float sd_zScoreRaw = sd_dVStdev != 0 ? (sd_dV - sd_dVSma) / sd_dVStdev : 0.0
+
+// تغيير جوهري: حالة Swing Delta الخاصة بالقرار تُثبّت على إغلاق الشمعة فقط.
+var int sd_dirConfirmed = 0
+var bool sd_flipConfirmed = false
+var float sd_shConfirmed = na
+var float sd_slConfirmed = na
+var float sd_zScoreConfirmed = 0.0
+if barstate.isconfirmed
+    sd_flipConfirmed := sd_dirRaw != nz(sd_dirConfirmed, sd_dirRaw)
+    sd_dirConfirmed := sd_dirRaw
+    sd_shConfirmed := sd_sh
+    sd_slConfirmed := sd_sl
+    sd_zScoreConfirmed := sd_zScoreRaw
+else
+    sd_flipConfirmed := false
+
+var float sd_wP = na
+var float sd_wM = na
+var lineState sd_path = lineState.new(array.new<chart.point>(), na)
+var array<chart.point> sd_prevPts = array.new<chart.point>()
+var polyline sd_prevLine = na
+
+if enSwingDelta
+    // الرسم اللحظي للمسار مسموح بصرياً، لكنه لا يغذي القرار ولا التنبيهات.
+    if sd_flipRaw
+        if not na(sd_prevLine)
+            polyline.delete(sd_prevLine)
+        sd_prevPts := copyPoints(sd_path.pts)
+        if array.size(sd_prevPts) > 0
+            sd_prevLine := polyline.new(sd_prevPts, false, false, line_color=color.new(sd_dirRaw[1] > 0 ? sd_bullCol : sd_bearCol, 50), line_style=line.style_dashed, line_width=2)
+
+        array.clear(sd_path.pts)
+        int aBar = sd_dirRaw > 0 ? sd_slb : sd_shb
+        float aPr = sd_dirRaw > 0 ? sd_sl : sd_sh
+        int bB = bi - aBar
+        sd_wP := aPr
+        sd_wM := 1.0
+
+        if bB > 0
+            for i = bB to 0
+                float a = alphaFromTracking(5)
+                sd_wP := (1.0 - a) * sd_wP + a * hlc3[i]
+                sd_wM := (1.0 - a) * sd_wM + a
+                if sd_wM > 0
+                    array.push(sd_path.pts, chart.point.from_index(bi - i, sd_wP / sd_wM))
+
+        if not na(sd_path.line)
+            polyline.delete(sd_path.line)
+        sd_path.line := polyline.new(sd_path.pts, false, false, line_color=sd_dirRaw > 0 ? sd_bullCol : sd_bearCol, line_width=2)
+    else
+        float a = alphaFromTracking(5)
+        sd_wP := (1.0 - a) * nz(sd_wP, hlc3) + a * hlc3
+        sd_wM := (1.0 - a) * nz(sd_wM, 1.0) + a
+        if sd_wM > 0
+            array.push(sd_path.pts, chart.point.from_index(bi, sd_wP / sd_wM))
+        if not na(sd_path.line)
+            polyline.delete(sd_path.line)
+        sd_path.line := polyline.new(sd_path.pts, false, false, line_color=sd_dirRaw > 0 ? sd_bullCol : sd_bearCol, line_width=2)
+
+// ═══════════════════════════════════════════════════════════
+// ████  2. CHOCH VWAP SMART MONEY (+ VOL SPIKE)  ████
+// ═══════════════════════════════════════════════════════════
+grpVwap = "2. إعدادات CHoCH VWAP"
+cv_pLen = input.int(10, "طول Pivot", minval=1, group=grpVwap)
+cv_rr   = input.float(2.0, "المخاطرة:العائد", minval=0.1, step=0.1, group=grpVwap, inline="cvrr")
+cv_slM  = input.float(3.0, "مضاعف ATR الأساسي", minval=0.1, step=0.1, group=grpVwap, inline="cvrr")
+cv_requireVolSpike = input.bool(true, "اشتراط اندفاع الحجم لإشارة CHoCH", group=grpVwap)
+cv_bullCol = input.color(color.rgb(0, 176, 230), "صاعد", group=grpVwap, inline="cvc")
+cv_bearCol = input.color(color.rgb(137, 82, 255), "هابط", group=grpVwap, inline="cvc")
+
+float cv_iH = ta.pivothigh(high, cv_pLen, cv_pLen)
+float cv_iL = ta.pivotlow(low, cv_pLen, cv_pLen)
+
+var float cv_lastH = na
+var float cv_lastL = na
+var int cv_lastHBar = na
+var int cv_lastLBar = na
+var bool cv_hTaken = false
+var bool cv_lTaken = false
+var int cv_trendConfirmed = 0
+
+// تغيير جوهري: تحديث Pivots الخاصة بالـ CHoCH على الإغلاق فقط.
+if barstate.isconfirmed
+    if not na(cv_iH)
+        cv_lastH := cv_iH
+        cv_lastHBar := bi - cv_pLen
+        cv_hTaken := false
+    if not na(cv_iL)
+        cv_lastL := cv_iL
+        cv_lastLBar := bi - cv_pLen
+        cv_lTaken := false
+
+bool cv_bullBreakRaw = ta.crossover(close, nz(cv_lastH, close + 1e10))
+bool cv_bearBreakRaw = ta.crossunder(close, nz(cv_lastL, close - 1e10))
+
+// تغيير جوهري: أول اختراق بعد حالة صفر لا يُعد CHoCH؛ CHoCH يحتاج انتقالاً من اتجاه معاكس مثبت.
+bool cv_bullChochCandidate = cv_bullBreakRaw and not cv_hTaken and cv_trendConfirmed == -1
+bool cv_bearChochCandidate = cv_bearBreakRaw and not cv_lTaken and cv_trendConfirmed == 1
+
+var bool cv_bullChochConfirmed = false
+var bool cv_bearChochConfirmed = false
+
+if barstate.isconfirmed
+    cv_bullChochConfirmed := cv_bullChochCandidate and (not cv_requireVolSpike or volSpikeConfirmed)
+    cv_bearChochConfirmed := cv_bearChochCandidate and (not cv_requireVolSpike or volSpikeConfirmed)
+
+    // تغيير جوهري: اتجاه CHoCH والأعلام لا تتغير إلا بعد إغلاق الشمعة.
+    if cv_bullBreakRaw and not cv_hTaken
+        if enChochVwap and cv_bullChochConfirmed and not na(cv_lastHBar)
+            line.new(cv_lastHBar, cv_lastH, bi, cv_lastH, color=cv_bullCol, style=line.style_dashed)
+        cv_trendConfirmed := 1
+        cv_hTaken := true
+
+    if cv_bearBreakRaw and not cv_lTaken
+        if enChochVwap and cv_bearChochConfirmed and not na(cv_lastLBar)
+            line.new(cv_lastLBar, cv_lastL, bi, cv_lastL, color=cv_bearCol, style=line.style_dashed)
+        cv_trendConfirmed := -1
+        cv_lTaken := true
+else
+    cv_bullChochConfirmed := false
+    cv_bearChochConfirmed := false
+
+// ═══════════════════════════════════════════════════════════
+// ████  3. SUPERTREND X966 (+ ADX REGIME)  ████
+// ═══════════════════════════════════════════════════════════
+grpSt = "3. إعدادات السوبرترند"
+st_aP = input.int(10, "طول ATR", minval=1, group=grpSt, inline="st1")
+st_fac = input.float(3.0, "المعامل", minval=0.1, step=0.1, group=grpSt, inline="st1")
+st_rr = input.float(2.0, "المخاطرة:العائد", minval=0.1, step=0.1, group=grpSt)
+st_bullCol = input.color(color.green, "صاعد", group=grpSt, inline="stc")
+st_bearCol = input.color(color.red, "هابط", group=grpSt, inline="stc")
+
+[st_valRaw, st_dirRaw] = ta.supertrend(st_fac, st_aP)
+
+// تغيير جوهري: اتجاه Supertrend الخاص بالقرار والتنبيه مثبت على الإغلاق.
+var float st_dirConfirmed = na
+var float st_valConfirmed = na
+var bool st_buyConfirmed = false
+var bool st_sellConfirmed = false
+if barstate.isconfirmed
+    float stPrev = nz(st_dirConfirmed, st_dirRaw)
+    st_buyConfirmed := stPrev > st_dirRaw and isTrendingConfirmed
+    st_sellConfirmed := stPrev < st_dirRaw and isTrendingConfirmed
+    st_dirConfirmed := st_dirRaw
+    st_valConfirmed := st_valRaw
+else
+    st_buyConfirmed := false
+    st_sellConfirmed := false
+
+plot(enSupertrend and st_dirRaw < 0 ? st_valRaw : na, "سوبرترند صاعد", color=st_bullCol, style=plot.style_linebr, linewidth=2)
+plot(enSupertrend and st_dirRaw > 0 ? st_valRaw : na, "سوبرترند هابط", color=st_bearCol, style=plot.style_linebr, linewidth=2)
+
+// ═══════════════════════════════════════════════════════════
+// ████  4. UNIFIED CONFLUENCE DECISION ENGINE  ████
+// ═══════════════════════════════════════════════════════════
+grpScore = "4. محرك القرار الموحد"
+wSwing = input.float(1.0, "وزن Swing Delta", minval=0.0, step=0.25, group=grpScore, inline="w1")
+wChoch = input.float(1.25, "وزن CHoCH", minval=0.0, step=0.25, group=grpScore, inline="w1")
+wSt = input.float(1.0, "وزن Supertrend", minval=0.0, step=0.25, group=grpScore, inline="w2")
+wVolBonus = input.float(0.35, "تعزيز الحجم", minval=0.0, step=0.05, group=grpScore, inline="w2")
+wRegimeBonus = input.float(0.35, "تعزيز الترند", minval=0.0, step=0.05, group=grpScore, inline="w3")
+wZBonus = input.float(0.30, "تعزيز Z-Score", minval=0.0, step=0.05, group=grpScore, inline="w3")
+minScoreForRR = input.float(70.0, "أقل Score لرسم RR موحد", minval=0.0, maxval=100.0, step=1.0, group=grpScore)
+
+var float confluenceScore = 0.0
+var string confluenceGrade = "D"
+var string confluenceBias = "neutral"
+var int confluenceAlignedSystems = 0
+var string confluenceTopSystem = "None"
+var bool confluenceHighGrade = false
+
+if barstate.isconfirmed
+    float bullPoints = 0.0
+    float bearPoints = 0.0
+    float maxPoints = 0.0
+    int bullSystems = 0
+    int bearSystems = 0
+    int activeSystems = 0
+
+    if enSwingDelta and wSwing > 0
+        activeSystems += 1
+        maxPoints += wSwing
+        if sd_dirConfirmed > 0
+            bullPoints += wSwing
+            bullSystems += 1
+        else if sd_dirConfirmed < 0
+            bearPoints += wSwing
+            bearSystems += 1
+
+    if enChochVwap and wChoch > 0
+        activeSystems += 1
+        maxPoints += wChoch
+        if cv_trendConfirmed == 1
+            bullPoints += wChoch
+            bullSystems += 1
+        else if cv_trendConfirmed == -1
+            bearPoints += wChoch
+            bearSystems += 1
+
+    if enSupertrend and wSt > 0
+        activeSystems += 1
+        maxPoints += wSt
+        if st_dirConfirmed < 0
+            bullPoints += wSt
+            bullSystems += 1
+        else if st_dirConfirmed > 0
+            bearPoints += wSt
+            bearSystems += 1
+
+    string baseBias = bullPoints > bearPoints ? "bull" : bearPoints > bullPoints ? "bear" : "neutral"
+
+    // تغيير جوهري: التعزيزات لا تُنشئ اتجاهاً من العدم، بل تقوي اتجاه الأنظمة المتوافقة فقط.
+    if baseBias != "neutral"
+        maxPoints += wVolBonus + wRegimeBonus + wZBonus
+
+        if volSpikeConfirmed
+            if baseBias == "bull"
+                bullPoints += wVolBonus
+            else
+                bearPoints += wVolBonus
+
+        if isTrendingConfirmed
+            if baseBias == "bull"
+                bullPoints += wRegimeBonus
+            else
+                bearPoints += wRegimeBonus
+
+        if math.abs(sd_zScoreConfirmed) >= sd_zExtreme
+            if sd_zScoreConfirmed > 0
+                bullPoints += wZBonus
+            else
+                bearPoints += wZBonus
+
+    confluenceBias := bullPoints > bearPoints ? "bull" : bearPoints > bullPoints ? "bear" : "neutral"
+    confluenceAlignedSystems := confluenceBias == "bull" ? bullSystems : confluenceBias == "bear" ? bearSystems : 0
+    float domPoints = math.max(bullPoints, bearPoints)
+    confluenceScore := maxPoints > 0 ? math.round((domPoints / maxPoints) * 100.0) : 0.0
+    confluenceGrade := f_grade(confluenceScore, confluenceAlignedSystems, confluenceBias)
+    confluenceHighGrade := (confluenceGrade == "AAA" or confluenceGrade == "AA" or confluenceGrade == "A") and confluenceScore >= minScoreForRR and confluenceAlignedSystems >= 2
+
+    // تغيير جوهري: تحديد النظام الأعلى وزناً داخل جهة القرار لاختيار RR واحد فقط.
+    float topW = -1.0
+    confluenceTopSystem := "None"
+    if confluenceBias == "bull"
+        if enSwingDelta and sd_dirConfirmed > 0 and wSwing > topW
+            topW := wSwing
+            confluenceTopSystem := "Swing Delta"
+        if enChochVwap and cv_trendConfirmed == 1 and wChoch > topW
+            topW := wChoch
+            confluenceTopSystem := "CHoCH VWAP"
+        if enSupertrend and st_dirConfirmed < 0 and wSt > topW
+            topW := wSt
+            confluenceTopSystem := "Supertrend"
+    else if confluenceBias == "bear"
+        if enSwingDelta and sd_dirConfirmed < 0 and wSwing > topW
+            topW := wSwing
+            confluenceTopSystem := "Swing Delta"
+        if enChochVwap and cv_trendConfirmed == -1 and wChoch > topW
+            topW := wChoch
+            confluenceTopSystem := "CHoCH VWAP"
+        if enSupertrend and st_dirConfirmed > 0 and wSt > topW
+            topW := wSt
+            confluenceTopSystem := "Supertrend"
+
+bool prevUnifiedBull = confluenceHighGrade[1] == true and confluenceBias[1] == "bull"
+bool prevUnifiedBear = confluenceHighGrade[1] == true and confluenceBias[1] == "bear"
+
+bool unifiedLongSignal = barstate.isconfirmed and confluenceHighGrade and confluenceBias == "bull" and not prevUnifiedBull
+bool unifiedShortSignal = barstate.isconfirmed and confluenceHighGrade and confluenceBias == "bear" and not prevUnifiedBear
+// تغيير جوهري: RR الموحد يُرسم عند تحول قرار عالي الجودة فقط، لا عند كل نظام منفصل.
+if unifiedLongSignal or unifiedShortSignal
+    bool buy = unifiedLongSignal
+    float rrUse = confluenceTopSystem == "Swing Delta" ? sd_rr : confluenceTopSystem == "CHoCH VWAP" ? cv_rr : st_rr
+    float slMultUse = confluenceTopSystem == "Swing Delta" ? sd_slM : confluenceTopSystem == "CHoCH VWAP" ? cv_slM : 1.0
+    float sl = na
+    if confluenceTopSystem == "Supertrend" and not na(st_valConfirmed)
+        sl := st_valConfirmed
+    else
+        float slDist = atrNow * slMultUse * dynAtrMult
+        sl := buy ? close - slDist : close + slDist
+
+    float risk = math.max(math.abs(close - sl), syminfo.mintick)
+    float tp = buy ? close + risk * rrUse : close - risk * rrUse
+    color bullUnified = confluenceTopSystem == "Swing Delta" ? sd_bullCol : confluenceTopSystem == "CHoCH VWAP" ? cv_bullCol : st_bullCol
+    color bearUnified = confluenceTopSystem == "Swing Delta" ? sd_bearCol : confluenceTopSystem == "CHoCH VWAP" ? cv_bearCol : st_bearCol
+    rr_unified.drawRR(close, sl, tp, bullUnified, bearUnified, buy, "X966 " + confluenceGrade + " / " + confluenceTopSystem)
+
+rr_unified.updateRR()
+
+// ═══════════════════════════════════════════════════════════
+// ████  DASHBOARD (UNIFIED DECISION)  ████
+// ═══════════════════════════════════════════════════════════
+var table dash = table.new(position.top_right, 3, 5, frame_color=themeBorderColor, border_width=1, border_color=themeBorderColor)
+
+if showDash and barstate.islast
+    table.cell(dash, 0, 0, "النظام", bgcolor=themeHeaderBg, text_color=themeTextColor)
+    table.cell(dash, 1, 0, "الحالة المؤكدة", bgcolor=themeHeaderBg, text_color=themeTextColor)
+    table.cell(dash, 2, 0, "فلتر القوة", bgcolor=themeHeaderBg, text_color=themeTextColor)
+
+    table.cell(dash, 0, 1, "سوينغ دلتا", bgcolor=themePanelBg, text_color=themeTextColor)
+    table.cell(dash, 1, 1, f_sysDirStr(sd_dirConfirmed > 0, sd_dirConfirmed < 0, enSwingDelta), bgcolor=f_sysDirCol(sd_dirConfirmed > 0, sd_dirConfirmed < 0, enSwingDelta, sd_bullCol, sd_bearCol), text_color=themeTextColor)
+    table.cell(dash, 2, 1, "Z: " + str.tostring(sd_zScoreConfirmed, "#.00"), bgcolor=themePanelBg, text_color=math.abs(sd_zScoreConfirmed) >= sd_zExtreme ? color.orange : themeMutedTextColor)
+
+    table.cell(dash, 0, 2, "CHoCH VWAP", bgcolor=themePanelBg, text_color=themeTextColor)
+    table.cell(dash, 1, 2, f_sysDirStr(cv_trendConfirmed == 1, cv_trendConfirmed == -1, enChochVwap), bgcolor=f_sysDirCol(cv_trendConfirmed == 1, cv_trendConfirmed == -1, enChochVwap, cv_bullCol, cv_bearCol), text_color=themeTextColor)
+    table.cell(dash, 2, 2, "Vol: " + (volSpikeConfirmed ? "نعم " : "لا ") + "(" + str.tostring(volRatioConfirmed, "#.0") + "x)", bgcolor=themePanelBg, text_color=volSpikeConfirmed ? color.lime : themeMutedTextColor)
+
+    table.cell(dash, 0, 3, "السوبرترند", bgcolor=themePanelBg, text_color=themeTextColor)
+    table.cell(dash, 1, 3, f_sysDirStr(st_dirConfirmed < 0, st_dirConfirmed > 0, enSupertrend), bgcolor=f_sysDirCol(st_dirConfirmed < 0, st_dirConfirmed > 0, enSupertrend, st_bullCol, st_bearCol), text_color=themeTextColor)
+    table.cell(dash, 2, 3, "Regime: " + (isTrendingConfirmed ? "ترند" : "تذبذب"), bgcolor=themePanelBg, text_color=isTrendingConfirmed ? color.lime : color.orange)
+
+    table.cell(dash, 0, 4, "القرار الموحد", bgcolor=themeHeaderBg, text_color=themeTextColor)
+    table.cell(dash, 1, 4, confluenceBias + " / " + confluenceGrade, bgcolor=f_gradeCol(confluenceGrade), text_color=themeTextColor)
+    table.cell(dash, 2, 4, "Score: " + str.tostring(confluenceScore, "#") + " | " + confluenceTopSystem, bgcolor=themeHeaderBg, text_color=themeTextColor)
+else if not showDash and barstate.islast
+    table.clear(dash, 0, 0, 2, 4)
+
+// ═══════════════════════════════════════════════════════════
+// ████  UNIFIED ALERTS  ████
+// ═══════════════════════════════════════════════════════════
+// صيغة JSON النهائية للـ MCP agent عبر alert():
+// {"symbol":"BTCUSDT","tf":"15","grade":"AAA","score":92,"bias":"bull","vol_spike":true,"regime":"trend"}
+// في TradingView اختر alert: Any alert() function call حتى تصل القيم الديناميكية كاملة.
+
+// تنبيهات الأنظمة الفردية مبنية على الحالات المؤكدة فقط.
+alertcondition(enSwingDelta and sd_flipConfirmed and sd_dirConfirmed > 0, "دلتا: صاعد مؤكد", "تحول ضغط سوينغ دلتا إلى صاعد بعد إغلاق الشمعة.")
+alertcondition(enSwingDelta and sd_flipConfirmed and sd_dirConfirmed < 0, "دلتا: هابط مؤكد", "تحول ضغط سوينغ دلتا إلى هابط بعد إغلاق الشمعة.")
+
+alertcondition(enChochVwap and cv_bullChochConfirmed, "CHoCH: صاعد مؤكد", "تحول نظام CHoCH VWAP إلى صاعد بعد إغلاق الشمعة.")
+alertcondition(enChochVwap and cv_bearChochConfirmed, "CHoCH: هابط مؤكد", "تحول نظام CHoCH VWAP إلى هابط بعد إغلاق الشمعة.")
+
+// تغيير جوهري: تنبيه Supertrend يطابق منطق الرسم ويشترط isTrending.
+alertcondition(enSupertrend and st_buyConfirmed and isTrendingConfirmed, "سوبرترند: صاعد مؤكد", "تحول نظام السوبرترند إلى صاعد داخل Regime ترند.")
+alertcondition(enSupertrend and st_sellConfirmed and isTrendingConfirmed, "سوبرترند: هابط مؤكد", "تحول نظام السوبرترند إلى هابط داخل Regime ترند.")
+
+/// تغيير جوهري: كشف التوافق صار انتقال بولياني نظيف لا crossover رقمي.
+bool allBull = (sd_dirConfirmed > 0 or not enSwingDelta) and (cv_trendConfirmed == 1 or not enChochVwap) and (st_dirConfirmed < 0 or not enSupertrend)
+bool allBear = (sd_dirConfirmed < 0 or not enSwingDelta) and (cv_trendConfirmed == -1 or not enChochVwap) and (st_dirConfirmed > 0 or not enSupertrend)
+
+bool prevAllBull = allBull[1] == true
+bool prevAllBear = allBear[1] == true
+
+bool allBullTrigger = allBull and not prevAllBull and barstate.isconfirmed
+bool allBearTrigger = allBear and not prevAllBear and barstate.isconfirmed
+
+alertcondition(allBullTrigger, "توافق كامل: صاعد مؤكد", "كل الأنظمة المفعلة متوافقة صعودًا بعد إغلاق الشمعة.")
+alertcondition(allBearTrigger, "توافق كامل: هابط مؤكد", "كل الأنظمة المفعلة متوافقة هبوطًا بعد إغلاق الشمعة.")
+
+if sendJsonAlerts and (unifiedLongSignal or unifiedShortSignal)
+    string json = '{"symbol":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","grade":"' + confluenceGrade + '","score":' + str.tostring(confluenceScore, "#") + ',"bias":"' + confluenceBias + '","vol_spike":' + f_boolJson(volSpikeConfirmed) + ',"regime":"' + (isTrendingConfirmed ? "trend" : "range") + '"}'
+    alert(json, alert.freq_once_per_bar_close)
